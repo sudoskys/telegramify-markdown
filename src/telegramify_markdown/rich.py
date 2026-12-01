@@ -1113,8 +1113,15 @@ def _extract_wrapped_text(html_text: str, tag: str) -> str | None:
     return None
 
 
+# A code block with a language and one without are matched separately: a single
+# pattern with a greedy body and an alternated close tag settles on "</pre>" and
+# leaves "</code>" in the body, which then gets escaped into visible text.
+_PRE_CODE_RE = re.compile(r'(<pre><code class="[^"]+">)(.*)(</code></pre>)', re.DOTALL)
+_PRE_RE = re.compile(r"(<pre>)(.*)(</pre>)", re.DOTALL)
+
+
 def _extract_pre_text(html_text: str) -> tuple[str, str, str] | None:
-    match = re.fullmatch(r"(<pre(?:><code class=\"[^\"]+\">|>))(.*)(</code></pre>|</pre>)", html_text, re.DOTALL)
+    match = _PRE_CODE_RE.fullmatch(html_text) or _PRE_RE.fullmatch(html_text)
     if not match:
         return None
     return match.group(1), match.group(2), match.group(3)
