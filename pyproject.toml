@@ -23,6 +23,7 @@ tests = [
     "PyYAML>=6.0.3",
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
+    "hypothesis>=6.168.5",
 ]
 
 [project.urls]
@@ -43,6 +44,7 @@ test-rich = "python -m unittest tests.test_rich"
 test-live-rich = { cmd = "python -m unittest tests.test_server.TelegramRichMessageLiveTest", env = { TELEGRAM_LIVE_REQUIRED = "1" } }
 test-live-stream = { cmd = "python -m unittest tests.test_server.TelegramStreamDraftLiveTest", env = { TELEGRAM_LIVE_REQUIRED = "1" } }
 test-stream = "pytest tests/test_stream.py -v"
+test-fuzz = { cmd = "python -m unittest tests.test_fuzz", env = { HYPOTHESIS_PROFILE = "thorough" } }
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
