@@ -11,7 +11,7 @@ This file routes agent work. It is not a README, tutorial, or changelog.
 | Product/API contract change | `docs/prd/README.md` | per-boundary PRD update | Living PRD updated; outcomes and contracts changed, not cutover steps |
 | Rich Message support | `docs/prd/rich-message.md` | PRD contract + converter implementation | Golden HTML tests, payload tests, `pdm run test`, and live `pdm run test-live-rich` before PR |
 | Architecture decision | `docs/adr/ACTIVE.md` | ADR decision workflow | ADR has invariant, alternatives, verification, and `frontmatter.prds` when applicable |
-| Code change | nearest source file and tests | Python/unittest workflow | Focused tests; broader `pdm run test` when conversion behavior changes |
+| Code change | nearest source file and tests | Python/unittest workflow | Focused tests; broader `pdm run test` when conversion behavior changes; `pdm run test-fuzz` when converter or splitter logic changes |
 | Test strategy | existing tests and failure evidence | `testing-methodology` | Risk, oracle, and fidelity are named |
 | Telegram API compatibility | official Bot API docs and `tests/test_server.py` | research + integration validation | Raw Bot API or wrapper-specific validation when available |
 
@@ -24,6 +24,7 @@ pdm install -G mermaid
 pdm run test
 pdm run test-rich
 pdm run test-live-rich
+pdm run test-fuzz
 pdm build
 make adr-lint
 make adr-index
