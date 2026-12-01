@@ -312,6 +312,23 @@ class SplitRichTest(unittest.TestCase):
             self.assertTrue(html.endswith("</pre>"))
             self.assertLessEqual(len(html.encode("utf-8")), 32768)
 
+    def test_html_mode_splits_oversized_pre_block_with_language(self):
+        """带语言的超长 code block 每个 chunk 都以 </code></pre> 闭合，且不泄漏 </code> 文本。"""
+        code = "\n".join(f"x_{n} = {n}" for n in range(4000))
+        result = telegramify_rich(f"```python\n{code}\n```")
+
+        self.assertGreater(len(result), 1)
+        open_tag = '<pre><code class="language-python">'
+        recovered = []
+        for item in result:
+            html = item.to_dict()["html"]
+            self.assertTrue(html.startswith(open_tag))
+            self.assertTrue(html.endswith("</code></pre>"))
+            self.assertNotIn("&lt;/code&gt;", html)
+            self.assertLessEqual(len(html.encode("utf-8")), 32768)
+            recovered.append(unescape(html.removeprefix(open_tag).removesuffix("</code></pre>")))
+        self.assertEqual("".join(recovered), code)
+
     def test_html_mode_splits_oversized_escaped_pre_block(self):
         """超长 code block 含 HTML 特殊字符时保持可见文本。"""
         visible = "<&>" * 12000
