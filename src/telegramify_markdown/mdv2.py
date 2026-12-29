@@ -104,6 +104,11 @@ def entities_to_markdownv2(text: str, entities: list[MessageEntity] | None = Non
         else:
             other_entities.append(ent)
 
+    # MarkdownV2 reads everything between backticks literally, so when code/pre
+    # shares its range with another entity it has to be the inner one. The sort
+    # is stable, and later entities open inside (and close before) earlier ones.
+    other_entities.sort(key=lambda e: e.type in _CODE_ENTITY_TYPES)
+
     # Blockquote position lookup runs once per line, so it must be constant or
     # logarithmic.
     expandable_starts = {

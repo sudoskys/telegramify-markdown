@@ -276,6 +276,24 @@ class NestedEntityTest(unittest.TestCase):
         self.assertNotIn("__*hello__*", result)
 
 
+class CodeSharingRangeTest(unittest.TestCase):
+    def test_code_is_innermost_when_ranges_are_equal(self):
+        """Markers inside backticks are literal, so code has to be the inner entity"""
+        cases = [
+            (MessageEntity(type="bold", offset=0, length=3), "*`a_b`*"),
+            (
+                MessageEntity(type="text_link", offset=0, length=3, url="https://a.io"),
+                "[`a_b`](https://a.io)",
+            ),
+        ]
+        code = MessageEntity(type="code", offset=0, length=3)
+        for outer, expected in cases:
+            # convert() lists the code entity first; the order must not matter.
+            for entities in ([code, outer], [outer, code]):
+                with self.subTest(outer=outer.type, first=entities[0].type):
+                    self.assertEqual(entities_to_markdownv2("a_b", entities), expected)
+
+
 class AdjacentEntityTest(unittest.TestCase):
     def test_adjacent_entities(self):
         """相邻 entity：bold 紧接 italic"""
