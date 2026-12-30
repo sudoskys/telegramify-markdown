@@ -335,6 +335,21 @@ class NoEntitiesTest(unittest.TestCase):
 
 
 class SplitMarkdownV2Test(unittest.TestCase):
+    def test_short_chunks_can_still_split_around_astral_characters(self):
+        self.assertEqual(split_markdownv2("📌!", [], 3), ["📌", r"\!"])
+        self.assertEqual(
+            split_markdownv2("📌a", [MessageEntity("bold", 0, 3)], 4),
+            ["*📌*", "*a*"],
+        )
+
+    def test_single_character_fits_after_omitting_blank_chunk(self):
+        self.assertEqual(split_markdownv2(" !", [], 2), [r"\!"])
+
+    def test_unsplittable_output_raises(self):
+        for text, limit in [("!", 1), ("📌", 1), ("", 0)]:
+            with self.subTest(text=text, limit=limit), self.assertRaises(ValueError):
+                split_markdownv2(text, [], limit)
+
     def test_split_respects_rendered_limit_after_escaping(self):
         text = ("a.b! " * 30).strip()
         chunks = split_markdownv2(text, [], max_utf16_len=20)

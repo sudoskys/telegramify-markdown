@@ -121,21 +121,41 @@ class EntityFuzzTest(unittest.TestCase):
             self.assertTrue(_is_surrogate_boundary(text, entity.offset + entity.length), entity)
         entities_to_markdownv2(text, entities)
 
-    @given(markdown_text, st.integers(min_value=2, max_value=200))
-    def test_split_entities_respects_limit(self, markdown, limit):
+    @given(markdown_text, st.integers(min_value=1, max_value=80))
+    def test_split_matches_character_by_character_packing(self, markdown, limit):
         text, entities = convert(markdown)
+        widths = [len(char.encode("utf-16-le")) // 2 for char in text]
+        if any(width > limit for width in widths):
+            with self.assertRaises(ValueError):
+                split_entities(text, entities, limit)
+            return
+
+        # Reference model packs one character at a time and checks every
+        # entity against every chunk, including chunks skipped as blank.
+        expected = []
+        start = offset = 0
+        while start < len(text):
+            end = start
+            remaining = limit
+            while end < len(text) and widths[end] <= remaining:
+                remaining -= widths[end]
+                end += 1
+            if end < len(text) and "\n" in text[start:end]:
+                end = text.rindex("\n", start, end) + 1
+            stop = offset + sum(widths[start:end])
+            if text[start:end].strip():
+                group = []
+                for entity in entities:
+                    overlap = range(max(entity.offset, offset), min(entity.offset + entity.length, stop))
+                    if overlap:
+                        group.append(dict(entity.to_dict(), offset=overlap.start - offset, length=len(overlap)))
+                expected.append((text[start:end], group))
+            start, offset = end, stop
+
         chunks = split_entities(text, entities, limit)
-        for chunk_text, chunk_entities in chunks:
-            chunk_len = utf16_len(chunk_text)
-            self.assertLessEqual(chunk_len, limit)
-            self.assertTrue(chunk_text.strip())
-            for entity in chunk_entities:
-                self.assertGreater(entity.length, 0, entity)
-                self.assertGreaterEqual(entity.offset, 0, entity)
-                self.assertLessEqual(entity.offset + entity.length, chunk_len, entity)
         self.assertEqual(
-            "".join("".join(chunk_text.split()) for chunk_text, _ in chunks),
-            "".join(text.split()),
+            [(chunk, [e.to_dict() for e in group]) for chunk, group in chunks],
+            expected,
         )
 
 

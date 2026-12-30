@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 
-from telegramify_markdown.entity import MessageEntity, split_entities, utf16_len
+from telegramify_markdown.entity import MessageEntity, _entities_by_range, split_entities, utf16_len
 
 # MarkdownV2 普通文本需要转义的 20 个字符
 _MDV2_ESCAPE_CHARS = "_*[]()~`>#+-=|{}.!\\"
@@ -272,36 +272,28 @@ def split_markdownv2(
     too long after ``entities_to_markdownv2()``. This helper splits by the rendered
     MarkdownV2 length instead.
     """
-    if max_utf16_len <= 0:
-        raise ValueError("max_utf16_len must be greater than 0")
-    if not text:
-        return []
-
-    pending = split_entities(text, list(entities or []), max_utf16_len)
+    pending = split_entities(text, entities or [], max_utf16_len)
+    pending.reverse()
     chunks: list[str] = []
-
     while pending:
-        chunk_text, chunk_entities = pending.pop(0)
-        rendered = entities_to_markdownv2(chunk_text, chunk_entities)
+        chunk, group = pending.pop()
+        rendered = entities_to_markdownv2(chunk, group)
         if utf16_len(rendered) <= max_utf16_len:
             chunks.append(rendered)
             continue
 
-        plain_len = utf16_len(chunk_text)
-        if plain_len <= 1:
-            raise ValueError(
-                "A single text unit renders longer than max_utf16_len in MarkdownV2"
-            )
-
-        sub_limit = max(1, plain_len // 2)
-        sub_chunks = split_entities(chunk_text, chunk_entities, sub_limit)
-        if len(sub_chunks) == 1:
-            sub_limit = max(1, plain_len - 1)
-            sub_chunks = split_entities(chunk_text, chunk_entities, sub_limit)
-        if len(sub_chunks) == 1:
-            raise ValueError("Unable to split MarkdownV2 output within max_utf16_len")
-
-        pending = sub_chunks + pending
+        # Bisect at a code point boundary, never in the middle of a surrogate
+        # pair. Each step shortens both children even when one is all whitespace.
+        if len(chunk) == 1:
+            raise ValueError("A single character renders longer than max_utf16_len in MarkdownV2")
+        mid = len(chunk) // 2
+        left, right = chunk[:mid], chunk[mid:]
+        cut = utf16_len(left)
+        before, after = _entities_by_range(group, [(0, cut), (cut, utf16_len(chunk))])
+        if right.strip():
+            pending.append((right, after))
+        if left.strip():
+            pending.append((left, before))
 
     return chunks
 
