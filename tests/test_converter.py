@@ -121,6 +121,11 @@ class CodeBlockTest(unittest.TestCase):
 
 
 class HeadingTest(unittest.TestCase):
+    def test_matching_inline_style_does_not_split_heading_style(self):
+        text, entities = convert("##### *hello* world")
+        self.assertEqual(text, "hello world")
+        self.assertEqual(entities, [MessageEntity("italic", 0, 11)])
+
     def test_h1(self):
         text, entities = convert("# Title", latex_escape=False)
         self.assertIn("📌", text)
@@ -156,6 +161,22 @@ class HeadingTest(unittest.TestCase):
 
 
 class LinkTest(unittest.TestCase):
+    def test_link_and_image_close_their_own_emoji(self):
+        url = "tg://emoji?id=5368324170671202286"
+        for prefix in ("", "!"):
+            with self.subTest(prefix=prefix):
+                text, entities = convert(f"**x {prefix}[😀]({url}) y**")
+                self.assertEqual(text, "x 😀 y")
+                self.assertEqual(entities, [
+                    MessageEntity("custom_emoji", 2, 2, custom_emoji_id="5368324170671202286"),
+                    MessageEntity("bold", 0, 6),
+                ])
+
+    def test_empty_image_target_does_not_steal_parent_link(self):
+        text, entities = convert("[a ![b]() c](https://example.com)")
+        self.assertEqual(text, "a 🖼b c")
+        self.assertEqual(entities, [MessageEntity("text_link", 0, 7, url="https://example.com")])
+
     def test_inline_link(self):
         text, entities = convert("[Google](https://google.com)", latex_escape=False)
         link = _find_entity(entities, "text_link")
@@ -183,6 +204,11 @@ class ImageTest(unittest.TestCase):
 
 
 class BlockquoteTest(unittest.TestCase):
+    def test_nested_quotes_have_one_outer_range(self):
+        text, entities = convert("> a\n> > b")
+        self.assertEqual(text, "a\nb")
+        self.assertEqual(entities, [MessageEntity("blockquote", 0, 3)])
+
     def test_simple_blockquote(self):
         text, entities = convert("> quoted text", latex_escape=False)
         bq = _find_entity(entities, "blockquote")
@@ -216,6 +242,11 @@ class BlockquoteTest(unittest.TestCase):
 
 
 class TableTest(unittest.TestCase):
+    def test_math_is_rendered_inside_its_cell(self):
+        text, entities = convert("| a | b |\n|---|---|\n| $x$ | $$y$$ |")
+        self.assertEqual(text, "a | b\n--+--\nx | y")
+        self.assertEqual(entities, [MessageEntity("pre", 0, len(text))])
+
     def test_simple_table(self):
         md = "| a | b |\n| --- | --- |\n| 1 | 2 |"
         text, entities = convert(md, latex_escape=False)
@@ -250,6 +281,10 @@ class ListTest(unittest.TestCase):
 
 
 class SpoilerTest(unittest.TestCase):
+    def test_unclosed_html_does_not_swallow_complete_spoiler(self):
+        text, entities = convert("<tg-spoiler>oops and ||secret||")
+        self.assertEqual(_extract_entity_text(text, _find_entity(entities, "spoiler")), "secret")
+
     def test_spoiler(self):
         text, entities = convert("this is ||secret|| text", latex_escape=False)
         spoiler = _find_entity(entities, "spoiler")

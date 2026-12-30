@@ -271,20 +271,6 @@ class _TextBuffer:
         return "".join(self._parts)
 
 
-@dataclasses.dataclass(slots=True)
-class _EntityScope:
-    """An open entity waiting to be closed."""
-
-    entity_type: str
-    start_offset: int  # UTF-16 offset at push time
-    url: Optional[str] = None
-    language: Optional[str] = None
-    custom_emoji_id: Optional[str] = None
-    user: Optional[dict] = None
-    unix_time: Optional[int] = None
-    date_time_format: Optional[str] = None
-
-
 # --- EventWalker state machine -----------------------------------------------
 
 
@@ -293,7 +279,7 @@ class EventWalker:
 
     def __init__(self, config: RenderConfig, source_markdown: str) -> None:
         self._buf = _TextBuffer()
-        self._entity_stack: list[_EntityScope] = []
+        self._open_entities: dict[str, list[MessageEntity]] = {}
         self._entities: list[MessageEntity] = []
         self._segments: list[Segment] = []
         self._config = config
@@ -319,9 +305,6 @@ class EventWalker:
 
         # Heading state
         self._heading_entities: list[str] = []
-
-        # Blockquote state
-        self._blockquote_scopes: list[_EntityScope] = []
 
     def walk(self, events: tuple) -> tuple[str, list[MessageEntity], list[Segment]]:
         for event in events:
@@ -411,7 +394,7 @@ class EventWalker:
             elif "Link" in tag:
                 self._on_start_link(tag["Link"])
             elif "Image" in tag:
-                self._on_start_image(tag["Image"])
+                self._on_start_link(tag["Image"], image=True)
             elif "List" in tag:
                 self._on_start_list(tag["List"], source_start)
             elif "Table" in tag:
@@ -442,10 +425,8 @@ class EventWalker:
             self._on_end_table_row()
         elif tag == "TableHead":
             self._on_end_table_row()  # Header cells are directly inside TableHead
-        elif tag == "Link":
-            self._pop_entity("text_link")
-        elif tag == "Image":
-            self._pop_entity_any()
+        elif tag in ("Link", "Image"):
+            self._pop_entity("link")
         elif tag == "FootnoteDefinition":
             pass
         elif isinstance(tag, dict):
@@ -501,16 +482,15 @@ class EventWalker:
         converted = math
         if _contains_latex_symbols(math):
             converted = _latex_helper.convert(math).strip().strip("\n")
-        start = self._buf.utf16_offset
-        self._buf.write(converted)
-        length = self._buf.utf16_offset - start
-        if length > 0:
-            self._entities.append(MessageEntity(type="code", offset=start, length=length))
+        self._on_inline_code(converted)
 
     def _on_display_math(self, math: str, source_range: dict[str, int] | None = None) -> None:
         converted = math
         if _contains_latex_symbols(math):
             converted = _latex_helper.convert(math).strip()
+        if self._in_table_cell:
+            self._on_text(converted)
+            return
         self._ensure_block_spacing(self._source_start(source_range))
         start = self._buf.utf16_offset
         self._buf.write(converted)
@@ -650,50 +630,22 @@ class EventWalker:
 
     def _on_start_blockquote(self, source_start: int | None = None) -> None:
         self._ensure_block_spacing(source_start)
-        scope = _EntityScope("blockquote", self._buf.utf16_offset)
-        self._blockquote_scopes.append(scope)
+        self._push_entity("blockquote")
 
     def _on_end_blockquote(self) -> None:
-        if self._blockquote_scopes:
-            scope = self._blockquote_scopes.pop()
-            length = self._buf.utf16_offset - scope.start_offset
-            if length > 0:
-                self._entities.append(
-                    MessageEntity(
-                        type="blockquote",
-                        offset=scope.start_offset,
-                        length=length,
-                    )
-                )
+        self._pop_entity("blockquote")
         self._mark_block_end()
 
-    # -- Links -----------------------------------------------------------------
-
-    def _on_start_link(self, link_data: dict) -> None:
-        dest_url = link_data.get("dest_url", "")
-        emoji_id = _validate_telegram_emoji(dest_url)
+    def _on_start_link(self, data: dict, *, image: bool = False) -> None:
+        url = data.get("dest_url", "")
+        emoji_id = _validate_telegram_emoji(url)
         if emoji_id:
-            self._push_entity("custom_emoji", custom_emoji_id=emoji_id)
-        elif dest_url:
-            self._push_entity("text_link", url=dest_url)
-        # Empty URL links are rendered as plain text (no entity)
-
-    # -- Images ----------------------------------------------------------------
-
-    def _on_start_image(self, image_data: dict) -> None:
-        dest_url = image_data.get("dest_url", "")
-        emoji_id = _validate_telegram_emoji(dest_url)
-        if emoji_id:
-            self._push_entity("custom_emoji", custom_emoji_id=emoji_id)
+            self._push_entity("custom_emoji", scope="link", custom_emoji_id=emoji_id)
         else:
-            # Route through _on_text rather than writing _buf directly: inside a
-            # table cell the image symbol must land in _cell_parts, otherwise it
-            # leaks out ahead of the rendered table and skews the column widths.
-            self._on_text(self._config.markdown_symbol.image)
-            # Inside a cell _buf does not advance, so the entity ends up
-            # zero-length and _finalize_entity drops it. Still push it: without
-            # it End(Image)'s _pop_entity_any would close an outer scope.
-            self._push_entity("text_link", url=dest_url)
+            if image:
+                self._on_text(self._config.markdown_symbol.image)
+            # Empty targets still consume their matching End event.
+            self._push_entity("text_link", scope="link", url=url)
 
     # -- Lists -----------------------------------------------------------------
 
@@ -788,44 +740,26 @@ class EventWalker:
 
     # -- Entity helpers --------------------------------------------------------
 
-    def _push_entity(self, entity_type: str, **kwargs) -> None:
-        scope = _EntityScope(
-            entity_type=entity_type,
-            start_offset=self._buf.utf16_offset,
-            **kwargs,
-        )
-        self._entity_stack.append(scope)
+    def _push_entity(self, entity_type: str, *, scope: str | None = None, **kwargs) -> None:
+        # The parser closes links and images by source tag, regardless of
+        # whether the destination produced a text link or a custom emoji.
+        entity = MessageEntity(entity_type, self._buf.utf16_offset, 0, **kwargs)
+        self._open_entities.setdefault(scope or entity_type, []).append(entity)
 
-    def _pop_entity(self, entity_type: str) -> None:
-        # Find the matching scope (search from top)
-        for i in range(len(self._entity_stack) - 1, -1, -1):
-            if self._entity_stack[i].entity_type == entity_type:
-                scope = self._entity_stack.pop(i)
-                self._finalize_entity(scope)
-                return
-
-    def _pop_entity_any(self) -> None:
-        if self._entity_stack:
-            scope = self._entity_stack.pop()
-            self._finalize_entity(scope)
-
-    def _finalize_entity(self, scope: _EntityScope) -> None:
-        length = self._buf.utf16_offset - scope.start_offset
-        if length <= 0:
+    def _pop_entity(self, scope: str) -> None:
+        stack = self._open_entities.get(scope)
+        if not stack:
             return
-        self._entities.append(
-            MessageEntity(
-                type=scope.entity_type,
-                offset=scope.start_offset,
-                length=length,
-                url=scope.url,
-                language=scope.language,
-                custom_emoji_id=scope.custom_emoji_id,
-                user=scope.user,
-                unix_time=scope.unix_time,
-                date_time_format=scope.date_time_format,
-            )
-        )
+        entity = stack.pop()
+        if stack and scope in ("bold", "italic", "strikethrough", "underline", "blockquote"):
+            # A style nested in itself, e.g. emphasis in an italic heading,
+            # is already covered by its outer range.
+            return
+        if entity.type == "text_link" and not entity.url:
+            return
+        entity.length = self._buf.utf16_offset - entity.offset
+        if entity.length > 0:
+            self._entities.append(entity)
 
     @staticmethod
     def _source_start(source_range: dict[str, int] | None) -> int | None:
