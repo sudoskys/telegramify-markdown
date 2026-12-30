@@ -5,6 +5,29 @@ from telegramify_markdown.content import Text, File, Photo
 
 
 class ProcessMarkdownTest(unittest.IsolatedAsyncioTestCase):
+    async def test_clipping_around_files_and_newlines_uses_utf16(self):
+        from telegramify_markdown import MessageEntity, telegramify
+
+        result = await telegramify(
+            "**📌ab**\n\n```py\nx\n```\n\n[😀xy](https://example.com)",
+            max_message_length=3,
+        )
+        self.assertEqual([type(item) for item in result], [Text, Text, File, Text, Text])
+        self.assertEqual(
+            [(t.text, t.entities) for t in result if isinstance(t, Text)],
+            [
+                ("📌a", [MessageEntity("bold", 0, 3)]),
+                ("b", [MessageEntity("bold", 0, 1)]),
+                ("😀x", [MessageEntity("text_link", 0, 3, url="https://example.com")]),
+                ("y", [MessageEntity("text_link", 0, 1, url="https://example.com")]),
+            ],
+        )
+
+    async def test_impossible_length_fails_even_without_text(self):
+        for md, limit in [("😀", 1), ("", 0), ("```\nx\n```", -1)]:
+            with self.subTest(md=md), self.assertRaises(ValueError):
+                await process_markdown(md, max_message_length=limit)
+
     async def test_simple_text(self):
         results = await process_markdown("Hello **world**")
         self.assertEqual(len(results), 1)

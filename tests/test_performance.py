@@ -10,19 +10,19 @@ leaving room for CI noise.
 import time
 import unittest
 
-from telegramify_markdown import convert, markdownify
+from telegramify_markdown import MessageEntity, convert, markdownify, split_entities
 
 # Maximum time growth allowed for 4x the input. Linear is ~4x, quadratic ~16x.
 _MAX_GROWTH = 10.0
 
 
 def _best_of(fn, rounds: int = 3) -> float:
-    """Take the minimum across rounds to mask GC and scheduler noise."""
+    """Measure CPU work so time descheduled on a busy runner is excluded."""
     best = float("inf")
     for _ in range(rounds):
-        start = time.perf_counter()
+        start = time.process_time()
         fn()
-        best = min(best, time.perf_counter() - start)
+        best = min(best, time.process_time() - start)
     return best
 
 
@@ -52,6 +52,17 @@ class ConversionScalingTest(unittest.TestCase):
 
     def test_nested_blockquotes_scale_linearly(self):
         self._assert_scales_linearly(lambda n: "hi\n\n" + ">" * n + "x", 1000, 4000)
+
+
+class SplittingScalingTest(unittest.TestCase):
+    def test_many_short_lines_with_local_entities(self):
+        def measure(n):
+            text = "a📌\n" * n
+            entities = [MessageEntity("bold", 4 * i, 3) for i in reversed(range(n))]
+            return _best_of(lambda: split_entities(text, entities, 4))
+
+        small = measure(500)
+        self.assertLess(measure(2000) / small, _MAX_GROWTH)
 
 
 class MarkdownV2ScalingTest(unittest.TestCase):

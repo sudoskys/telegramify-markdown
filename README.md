@@ -402,6 +402,8 @@ Returns an ordered list of `Text`, `File`, or `Photo` objects.
 Split text + entities into chunks within a UTF-16 length limit. Splits at newline boundaries;
 entities spanning a split point are clipped into both chunks. Empty and whitespace-only
 chunks are omitted because Telegram rejects them as empty messages.
+Both this function and `telegramify()` raise `ValueError` if the limit is nonpositive
+or a character cannot fit. For example, a single 😀 requires two UTF-16 units.
 
 ### `markdownify(content, *, latex_escape=True) -> str`
 
@@ -469,6 +471,8 @@ Useful when you already have `(text, entities)` from `convert()` and need a Mark
 
 Split text + entities into Telegram MarkdownV2 strings within a rendered UTF-16 length limit.
 Use this instead of `split_entities()` when sending with `parse_mode="MarkdownV2"`.
+A nonpositive limit or a character that cannot fit with its escapes and formatting
+raises `ValueError`.
 
 ### `MessageEntity`
 

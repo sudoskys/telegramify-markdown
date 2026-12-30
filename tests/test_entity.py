@@ -2,7 +2,7 @@ import unittest
 from telegramify_markdown.entity import MessageEntity, utf16_len, split_entities
 
 
-class Utf16LenTest(unittest.TestCase):
+class Utf16ExamplesTest(unittest.TestCase):
     def test_empty(self):
         self.assertEqual(utf16_len(""), 0)
 
@@ -101,6 +101,12 @@ class MessageEntityTest(unittest.TestCase):
 
 
 class SplitEntitiesTest(unittest.TestCase):
+    def test_limit_must_fit_each_code_point(self):
+        for text, limit in [("", 0), ("x", -1), ("a📌b", 1)]:
+            with self.subTest(text=text, limit=limit), self.assertRaises(ValueError):
+                split_entities(text, [], limit)
+        self.assertEqual(split_entities("ab", [], 1), [("a", []), ("b", [])])
+
     def test_no_split_needed(self):
         text = "hello"
         entities = [MessageEntity(type="bold", offset=0, length=5)]

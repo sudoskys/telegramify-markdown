@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import dataclasses
+import re
+from bisect import bisect_right
+from collections.abc import Iterator
 from typing import Optional
 
 
@@ -58,32 +61,62 @@ class MessageEntity:
         return dataclasses.replace(self, **changes)
 
 
-def _find_newline_positions(text: str) -> list[int]:
-    """Find newline positions in text suitable for splitting.
-
-    Returns a list of Python string indices right after each newline,
-    sorted in order of appearance.
-    """
-    points: list[int] = []
-    for i, ch in enumerate(text):
-        if ch == "\n":
-            points.append(i + 1)
-    return points
+_ASTRAL = re.compile(r"[\U00010000-\U0010ffff]")
 
 
-def _build_utf16_offset_table(text: str) -> list[int]:
-    """Build a cumulative UTF-16 offset table for each character position.
+def _surrogate_offsets(text: str) -> list[int]:
+    """Return the UTF-16 offsets that fall inside a surrogate pair."""
+    if text.isascii():
+        return []
+    return [match.start() + n for n, match in enumerate(_ASTRAL.finditer(text), 1)]
 
-    Returns a list of length len(text)+1 where result[i] is the UTF-16
-    offset of text[i] (or the total length for i == len(text)).
-    """
-    offsets = [0] * (len(text) + 1)
-    cum = 0
-    for i, ch in enumerate(text):
-        offsets[i] = cum
-        cum += 2 if ord(ch) > 0xFFFF else 1
-    offsets[len(text)] = cum
-    return offsets
+
+def _split_text(text: str, max_utf16_len: int) -> Iterator[tuple[int, str]]:
+    """Yield each nonblank chunk with its original UTF-16 start offset."""
+    if max_utf16_len <= 0:
+        raise ValueError("max_utf16_len must be greater than 0")
+    if utf16_len(text) <= max_utf16_len:
+        if text.strip():
+            yield 0, text
+        return
+
+    interiors = _surrogate_offsets(text)
+    start = offset = 0
+    while start < len(text):
+        limit = offset + max_utf16_len
+        # Counting an interior at the limit rounds the cut down to the pair's start.
+        end = min(len(text), limit - bisect_right(interiors, limit))
+        if end == start:
+            raise ValueError("A single character exceeds max_utf16_len")
+        if end < len(text):
+            newline = text.rfind("\n", start, end)
+            if newline >= start:
+                end = newline + 1
+        chunk = text[start:end]
+        if chunk.strip():
+            yield offset, chunk
+        offset += utf16_len(chunk)
+        start = end
+
+
+def _entities_by_range(
+    entities: list[MessageEntity], ranges: list[tuple[int, int]]
+) -> list[list[MessageEntity]]:
+    """Clip entities to ordered, disjoint UTF-16 ranges, preserving input order."""
+    groups: list[list[MessageEntity]] = [[] for _ in ranges]
+    ends = [end for _, end in ranges]
+    for entity in entities:
+        stop = entity.offset + entity.length
+        # Seek directly to the first possible overlap, even for unsorted entities.
+        for index in range(bisect_right(ends, entity.offset), len(ranges)):
+            start, end = ranges[index]
+            if start >= stop:
+                break
+            left = max(entity.offset, start)
+            right = min(stop, end)
+            if left < right:
+                groups[index].append(entity.copy_with(offset=left - start, length=right - left))
+    return groups
 
 
 def split_entities(
@@ -91,91 +124,16 @@ def split_entities(
     entities: list[MessageEntity],
     max_utf16_len: int,
 ) -> list[tuple[str, list[MessageEntity]]]:
-    """Split (text, entities) into chunks not exceeding max_utf16_len UTF-16 code units.
+    """Split text at newlines when possible, clipping entities into each chunk.
 
-    Tries to split at newline boundaries. Entities that span a split boundary
-    are clipped into both chunks. Whitespace-only chunks are omitted because
-    Telegram rejects them as empty message text.
+    Whitespace-only chunks are omitted because Telegram rejects them. Raise
+    ValueError for a nonpositive UTF-16 limit or a character that cannot fit.
     """
-    total = utf16_len(text)
-    if total <= max_utf16_len:
-        if not text.strip():
-            return []
+    chunks = list(_split_text(text, max_utf16_len))
+    if not chunks:
+        return []
+    if len(chunks) == 1 and len(chunks[0][1]) == len(text):
         return [(text, list(entities))]
-
-    offsets = _build_utf16_offset_table(text)
-
-    # Build list of candidate split points (newline positions)
-    split_points = _find_newline_positions(text)
-
-    # Determine actual split positions using greedy packing
-    chunks_ranges: list[tuple[int, int]] = []  # (py_start, py_end)
-    py_start = 0
-
-    while py_start < len(text):
-        utf16_start = offsets[py_start]
-        utf16_budget = utf16_start + max_utf16_len
-
-        if offsets[len(text)] <= utf16_budget:
-            # Remaining text fits
-            chunks_ranges.append((py_start, len(text)))
-            break
-
-        # Find the last split point that fits within budget
-        best_split = None
-        for sp in split_points:
-            if sp <= py_start:
-                continue
-            if offsets[sp] <= utf16_budget:
-                best_split = sp
-            else:
-                break
-
-        if best_split is None or best_split == py_start:
-            # No newline split fits -- hard split at max_utf16_len boundary
-            best_split = py_start
-            for i in range(py_start + 1, len(text) + 1):
-                if offsets[i] > utf16_budget:
-                    best_split = i - 1
-                    break
-            if best_split == py_start:
-                best_split = py_start + 1  # Force progress
-
-        chunks_ranges.append((py_start, best_split))
-        py_start = best_split
-
-    # Assign entities to chunks, clipping as needed
-    result: list[tuple[str, list[MessageEntity]]] = []
-    for chunk_py_start, chunk_py_end in chunks_ranges:
-        chunk_text = text[chunk_py_start:chunk_py_end]
-        chunk_utf16_start = offsets[chunk_py_start]
-        chunk_utf16_end = offsets[chunk_py_end]
-        chunk_entities: list[MessageEntity] = []
-
-        for ent in entities:
-            ent_start = ent.offset
-            ent_end = ent.offset + ent.length
-
-            # Check overlap
-            if ent_end <= chunk_utf16_start or ent_start >= chunk_utf16_end:
-                continue  # No overlap
-
-            # Clip to chunk boundaries
-            clipped_start = max(ent_start, chunk_utf16_start)
-            clipped_end = min(ent_end, chunk_utf16_end)
-            clipped_length = clipped_end - clipped_start
-
-            if clipped_length <= 0:
-                continue
-
-            chunk_entities.append(
-                ent.copy_with(
-                    offset=clipped_start - chunk_utf16_start,
-                    length=clipped_length,
-                )
-            )
-
-        if chunk_text.strip():
-            result.append((chunk_text, chunk_entities))
-
-    return result
+    ranges = [(start, start + utf16_len(chunk)) for start, chunk in chunks]
+    groups = _entities_by_range(entities, ranges)
+    return [(chunk, group) for (_, chunk), group in zip(chunks, groups)]

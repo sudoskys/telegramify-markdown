@@ -30,6 +30,24 @@ Markdown input
 The existing entity backend remains the stable default. Rich Message support is
 a parallel output surface for Bot API 10.1 structured messages.
 
+## Text and MarkdownV2 delivery
+
+`convert()` returns plain text and entities with half-open UTF-16 ranges.
+`split_entities()` and `telegramify()` prefer line breaks, omit whitespace-only
+chunks and retain each intersecting entity's metadata, order and local range.
+`split_markdownv2()` budgets the rendered string including markers and escapes.
+All three reject nonpositive limits and raise `ValueError` when one character
+cannot fit. In MarkdownV2, two units fit 😀 or an escaped exclamation mark.
+A bold emoji takes four.
+
+`markdownify()` renders the same MarkdownV2 as passing `convert()` to
+`entities_to_markdownv2()`. Equal-range code is innermost regardless of input
+order. Nested repeats apply a style once. Crossed styles retain coverage by
+closing and reopening. Quotes cover whole lines, including list prefixes.
+Markers inside code are literal, so quoted code must contain no added prefixes.
+Empty, out-of-bounds and surrogate-splitting ranges contribute no markers.
+Telegram may normalize combinations outside its [nesting rules](https://core.telegram.org/bots/api#formatting-options).
+
 ## Split Standard
 
 Do not split PRDs by table count. Split by product boundary. A PRD deserves its

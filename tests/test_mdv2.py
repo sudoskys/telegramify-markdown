@@ -2,7 +2,9 @@
 
 import pathlib
 import unittest
+from itertools import permutations
 
+from telegramify_markdown import markdownify
 from telegramify_markdown.entity import MessageEntity, utf16_len
 from telegramify_markdown.mdv2 import (
     _escape_code,
@@ -124,6 +126,9 @@ class CodeTest(unittest.TestCase):
 
 
 class PreTest(unittest.TestCase):
+    def test_fence_metadata_cannot_leak_into_visible_code(self):
+        self.assertEqual(markdownify("```python title=demo\nvalue\n```"), "```python\nvalue\n```")
+
     def test_pre_no_lang(self):
         text = "line1\nline2"
         entities = [MessageEntity(type="pre", offset=0, length=11)]
@@ -204,6 +209,13 @@ class DateTimeTest(unittest.TestCase):
 
 
 class BlockquoteTest(unittest.TestCase):
+    def test_quote_uses_whole_lines_and_stops_before_the_following_heading(self):
+        self.assertEqual(markdownify("- > hi"), ">⦁ hi\n")
+        self.assertEqual(markdownify("> - a\n# b"), ">⦁ a\n📌 *__b__*")
+
+    def test_style_resumes_only_after_the_quote_terminating_newline(self):
+        self.assertEqual(markdownify("> ||hidden\n\nrest||"), ">||hidden||\n||\nrest||")
+
     def test_blockquote_single_line(self):
         text = "quoted text"
         entities = [MessageEntity(type="blockquote", offset=0, length=11)]
@@ -218,6 +230,22 @@ class BlockquoteTest(unittest.TestCase):
 
 
 class ExpandableBlockquoteTest(unittest.TestCase):
+    def test_quote_continues_before_markers_after_a_newline(self):
+        entities = [MessageEntity("expandable_blockquote", 0, 4), MessageEntity("bold", 0, 2)]
+        self.assertEqual(entities_to_markdownv2("x\ny\n", entities), "**>*x\n>*y||\n")
+
+    def test_normal_quote_after_expandable_quote_needs_a_separator(self):
+        entities = [MessageEntity("expandable_blockquote", 0, 1), MessageEntity("blockquote", 2, 1)]
+        self.assertEqual(entities_to_markdownv2("a\nb", entities), "**>a||\n**>b")
+
+    def test_consecutive_quotes_share_a_style_across_the_line_break(self):
+        entities = [
+            MessageEntity("blockquote", 2, 1),
+            MessageEntity("bold", 0, 3),
+            MessageEntity("blockquote", 0, 1),
+        ]
+        self.assertEqual(entities_to_markdownv2("a\nb", entities), ">*a\n>b*")
+
     def test_expandable_blockquote(self):
         text = "summary\ndetails"
         entities = [MessageEntity(type="expandable_blockquote", offset=0, length=utf16_len(text))]
@@ -239,6 +267,40 @@ class ExpandableBlockquoteTest(unittest.TestCase):
 
 
 class NestedEntityTest(unittest.TestCase):
+    def test_italic_underline_separator_survives_heading_and_adjacency(self):
+        self.assertEqual(markdownify("# *hey*"), "📌 *___hey_**__*")
+        self.assertEqual(markdownify("##### *hey* there"), "_hey there_")
+        self.assertEqual(
+            entities_to_markdownv2("xy", [MessageEntity("italic", 0, 1), MessageEntity("underline", 1, 1)]),
+            "_x_**__y__",
+        )
+
+    def test_crossing_styles_close_and_reopen_without_changing_coverage(self):
+        entities = [MessageEntity("italic", 1, 2), MessageEntity("bold", 0, 2)]
+        self.assertEqual(entities_to_markdownv2("abc", entities), "*a_b_*_c_")
+
+    def test_invalid_ranges_cannot_switch_escaping_mode(self):
+        invalid = [
+            MessageEntity("code", 0, 0),
+            MessageEntity("pre", 2, -2),
+            MessageEntity("bold", 1, 1),
+            MessageEntity("expandable_blockquote", 0, 4),
+        ]
+        self.assertEqual(entities_to_markdownv2("😀!", invalid), r"😀\!")
+
+    def test_only_exact_boundaries_survive_between_adjacent_emoji(self):
+        entities = [
+            MessageEntity("bold", 2, 2),
+            MessageEntity("code", 0, 3),
+            MessageEntity("italic", 3, 2),
+        ]
+        self.assertEqual(entities_to_markdownv2("😀📌!", entities), r"😀*📌*\!")
+
+    def test_user_mention_keeps_the_user_id(self):
+        mention = MessageEntity("text_mention", 0, 3, user={"id": 123})
+        self.assertEqual(entities_to_markdownv2("Ada", [mention]), "[Ada](tg://user?id=123)")
+        self.assertEqual(entities_to_markdownv2("Ada", [mention.copy_with(user=None)]), "Ada")
+
     def test_nested_bold_italic(self):
         """嵌套 entity：bold 包含 italic"""
         text = "bold italic end"
@@ -274,6 +336,44 @@ class NestedEntityTest(unittest.TestCase):
         # 验证不会出现交叉标记
         self.assertNotIn("*__hello*__", result)
         self.assertNotIn("__*hello__*", result)
+
+
+class CodeSharingRangeTest(unittest.TestCase):
+    def test_code_is_innermost_for_every_order_of_stacked_styles(self):
+        entities = [MessageEntity(kind, 2, 3) for kind in ("code", "italic", "bold")]
+        for order in permutations(entities):
+            self.assertEqual(entities_to_markdownv2("📌a_b", list(order)), "📌*_`a_b`_*")
+
+    def test_code_from_markdown_and_clipped_code_have_the_same_nesting(self):
+        self.assertEqual(markdownify("Run **`npm i`** now"), "Run *`npm i`* now")
+        self.assertEqual(
+            split_markdownv2("ab😀cd", [MessageEntity("code", 2, 2), MessageEntity("bold", 0, 6)], 6),
+            ["*ab*", "*`😀`*", "*cd*"],
+        )
+
+    def test_style_that_starts_inside_code_resumes_after_it(self):
+        entities = [MessageEntity("italic", 1, 4), MessageEntity("code", 0, 3)]
+        self.assertEqual(entities_to_markdownv2("a_b📌", entities), "`a_b`_📌_")
+
+    def test_pre_is_literal_even_if_a_style_starts_inside_it(self):
+        entities = [MessageEntity("pre", 0, 3, language="py"), MessageEntity("bold", 1, 1)]
+        self.assertEqual(entities_to_markdownv2("a_b", entities), "```py\na_b\n```")
+
+    def test_code_is_innermost_when_ranges_are_equal(self):
+        """Markers inside backticks are literal, so code has to be the inner entity"""
+        cases = [
+            (MessageEntity(type="bold", offset=0, length=3), "*`a_b`*"),
+            (
+                MessageEntity(type="text_link", offset=0, length=3, url="https://a.io"),
+                "[`a_b`](https://a.io)",
+            ),
+        ]
+        code = MessageEntity(type="code", offset=0, length=3)
+        for outer, expected in cases:
+            # convert() lists the code entity first; the order must not matter.
+            for entities in ([code, outer], [outer, code]):
+                with self.subTest(outer=outer.type, first=entities[0].type):
+                    self.assertEqual(entities_to_markdownv2("a_b", entities), expected)
 
 
 class AdjacentEntityTest(unittest.TestCase):
@@ -317,6 +417,21 @@ class NoEntitiesTest(unittest.TestCase):
 
 
 class SplitMarkdownV2Test(unittest.TestCase):
+    def test_short_chunks_can_still_split_around_astral_characters(self):
+        self.assertEqual(split_markdownv2("📌!", [], 3), ["📌", r"\!"])
+        self.assertEqual(
+            split_markdownv2("📌a", [MessageEntity("bold", 0, 3)], 4),
+            ["*📌*", "*a*"],
+        )
+
+    def test_single_character_fits_after_omitting_blank_chunk(self):
+        self.assertEqual(split_markdownv2(" !", [], 2), [r"\!"])
+
+    def test_unsplittable_output_raises(self):
+        for text, limit in [("!", 1), ("📌", 1), ("", 0)]:
+            with self.subTest(text=text, limit=limit), self.assertRaises(ValueError):
+                split_markdownv2(text, [], limit)
+
     def test_split_respects_rendered_limit_after_escaping(self):
         text = ("a.b! " * 30).strip()
         chunks = split_markdownv2(text, [], max_utf16_len=20)
@@ -375,8 +490,6 @@ class RoundtripTest(unittest.TestCase):
         self.assertIn("https://example.com", result)
 
     def test_markdownify_blockquote_before_code_block_without_blank_line(self):
-        from telegramify_markdown import markdownify
-
         md = ">Text example 1\n```py\nSecond line example\nThird line example\n```"
         result = markdownify(md, latex_escape=False)
         self.assertEqual(
@@ -385,8 +498,6 @@ class RoundtripTest(unittest.TestCase):
         )
 
     def test_markdownify_blockquote_before_code_block_with_blank_line(self):
-        from telegramify_markdown import markdownify
-
         md = ">Text example 1\n\n```py\nSecond line example\nThird line example\n```"
         result = markdownify(md, latex_escape=False)
         self.assertEqual(
@@ -420,17 +531,9 @@ class PreBeforeBlockquoteTest(unittest.TestCase):
         self.assertIn(">quoted", result)
         self.assertNotIn(">code", result)
 
-    def test_pre_inside_blockquote(self):
-        """pre block 在 blockquote 内部，``` 行也应有 > 前缀"""
-        text = "quoted code here"
-        entities = [
-            MessageEntity(type="blockquote", offset=0, length=16),
-            MessageEntity(type="pre", offset=7, length=4),
-        ]
-        result = entities_to_markdownv2(text, entities)
-        # 所有行都应有 > 前缀
-        for line in result.split("\n"):
-            self.assertTrue(line.startswith(">"), f"Line missing > prefix: {repr(line)}")
+    def test_pre_inside_blockquote_keeps_prefixes_out_of_code(self):
+        source = "> quote\n> ```py\n> a\n> b\n> ```\n> after"
+        self.assertEqual(markdownify(source), ">quote\n>```py\na\nb```\n>after")
 
     def test_blockquote_not_at_start(self):
         """blockquote 不在文本开头"""
