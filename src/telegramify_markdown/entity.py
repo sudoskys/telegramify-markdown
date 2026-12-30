@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import re
 from bisect import bisect_right
 from collections.abc import Iterator
 from typing import Optional
@@ -60,13 +61,14 @@ class MessageEntity:
         return dataclasses.replace(self, **changes)
 
 
-def _utf16_offsets(text: str) -> Iterator[int]:
-    """Yield the offset at each Python character boundary, including the end."""
-    offset = 0
-    yield offset
-    for char in text:
-        offset += 2 if ord(char) > 0xFFFF else 1
-        yield offset
+_ASTRAL = re.compile(r"[\U00010000-\U0010ffff]")
+
+
+def _surrogate_offsets(text: str) -> list[int]:
+    """Return the UTF-16 offsets that fall inside a surrogate pair."""
+    if text.isascii():
+        return []
+    return [match.start() + n for n, match in enumerate(_ASTRAL.finditer(text), 1)]
 
 
 def _split_text(text: str, max_utf16_len: int) -> Iterator[tuple[int, str]]:
@@ -78,10 +80,12 @@ def _split_text(text: str, max_utf16_len: int) -> Iterator[tuple[int, str]]:
             yield 0, text
         return
 
-    offsets = list(_utf16_offsets(text))
-    start = 0
+    interiors = _surrogate_offsets(text)
+    start = offset = 0
     while start < len(text):
-        end = bisect_right(offsets, offsets[start] + max_utf16_len, lo=start) - 1
+        limit = offset + max_utf16_len
+        # Counting an interior at the limit rounds the cut down to the pair's start.
+        end = min(len(text), limit - bisect_right(interiors, limit))
         if end == start:
             raise ValueError("A single character exceeds max_utf16_len")
         if end < len(text):
@@ -90,7 +94,8 @@ def _split_text(text: str, max_utf16_len: int) -> Iterator[tuple[int, str]]:
                 end = newline + 1
         chunk = text[start:end]
         if chunk.strip():
-            yield offsets[start], chunk
+            yield offset, chunk
+        offset += utf16_len(chunk)
         start = end
 
 

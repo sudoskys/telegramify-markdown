@@ -2,119 +2,115 @@
 
 from __future__ import annotations
 
+import re
 from bisect import bisect_left, bisect_right
-from collections.abc import Iterator
-from itertools import pairwise
+from dataclasses import dataclass
 
 from telegramify_markdown.entity import (
     MessageEntity,
     _entities_by_range,
-    _utf16_offsets,
+    _surrogate_offsets,
     split_entities,
     utf16_len,
 )
 
 
-def _escape_table(chars: str) -> dict[int, str]:
-    return str.maketrans({ch: "\\" + ch for ch in chars})
-
-
-_MDV2_TRANS = _escape_table("_*[]()~`>#+-=|{}.!\\")
-_CODE_TRANS = _escape_table("`\\")
-_URL_TRANS = _escape_table(")\\")
+_RESERVED = "_*[]()~`>#+-=|{}.!\\"
+_NEEDS_ESCAPE = re.compile(f"[{re.escape(_RESERVED)}]")
+_MDV2_TRANS = str.maketrans({ch: "\\" + ch for ch in _RESERVED})
 
 
 def _escape_markdownv2(text: str) -> str:
+    if not _NEEDS_ESCAPE.search(text):
+        return text
     return text.translate(_MDV2_TRANS)
 
 
 def _escape_code(text: str) -> str:
-    return text.translate(_CODE_TRANS)
+    return text.replace("\\", "\\\\").replace("`", "\\`")
 
 
 def _escape_url(url: str) -> str:
-    return url.translate(_URL_TRANS)
+    return url.replace("\\", "\\\\").replace(")", "\\)")
 
 
 _QUOTES = ("blockquote", "expandable_blockquote")
 _CODE = ("pre", "code")
-_STYLES = {"bold": "*", "underline": "__", "italic": "_", "strikethrough": "~", "spoiler": "||"}
+_STYLES = {
+    "bold": ("*", "*"),
+    "underline": ("__", "__"),
+    "italic": ("_", "_"),
+    "strikethrough": ("~", "~"),
+    "spoiler": ("||", "||"),
+}
 # For equal spans, backticks must open last. Every marker inside them is literal.
 _ORDER = {
-    kind: rank for rank, kind in enumerate(
+    kind: rank
+    for rank, kind in enumerate(
         (*_QUOTES, "text_link", "text_mention", "custom_emoji", "date_time", *_STYLES, *_CODE)
     )
 }
 
 
-def _nesting_key(entity: MessageEntity) -> tuple[bool, int, int, int]:
-    return (entity.type not in _QUOTES, entity.offset, -entity.length, _ORDER[entity.type])
+_Span = tuple[int, int, MessageEntity]
 
 
-def _runs(
-    text: str, entities: list[MessageEntity]
-) -> Iterator[tuple[int, int, list[MessageEntity]]]:
-    """Yield Python slices and their outer-to-inner formatting at each boundary."""
-    indices = dict(zip(_utf16_offsets(text), range(len(text) + 1)))
-    total = next(reversed(indices))
-    events: dict[int, list[MessageEntity]] = {0: []}
-    quote_breaks: set[int] = set()
+def _spans(text: str, entities: list[MessageEntity]) -> list[_Span]:
+    """Resolve UTF-16 offsets once and align quotes to complete lines."""
+    interiors = _surrogate_offsets(text)
+    size = len(text) + len(interiors)
+    spans: list[_Span] = []
+    quotes: list[_Span] = []
     lines: list[int] = []
     for entity in entities:
         start, end = entity.offset, entity.offset + entity.length
-        if end <= start or start not in indices or end not in indices or entity.type not in _ORDER:
+        if not 0 <= start < end <= size or entity.type not in _ORDER:
             continue
+        if interiors:
+            left = bisect_left(interiors, start)
+            right = bisect_left(interiors, end, left)
+            if (left < len(interiors) and interiors[left] == start) or (
+                right < len(interiors) and interiors[right] == end
+            ):
+                continue
+            start -= left
+            end -= right
         if entity.type in _QUOTES:
-            # MarkdownV2 can quote only whole lines. Include any list prefix
-            # and leave the terminating newline free of inline markers.
-            if not lines:
-                lines = [0] + [offset + 1 for offset, char in zip(indices, text) if char == "\n"]
-            start = lines[bisect_right(lines, start) - 1]
-            following = bisect_left(lines, end)
-            if following < len(lines):
-                end = lines[following] - 1
-                quote_breaks.add(end)
-                events.setdefault(end + 1, [])
-            else:
-                end = total
+            if text[end - 1] == "\n":
+                end -= 1
+            if (start and text[start - 1] != "\n") or (end < len(text) and text[end] != "\n"):
+                if not lines:
+                    lines = [0] + [i + 1 for i, char in enumerate(text) if char == "\n"]
+                start = lines[bisect_right(lines, start) - 1]
+                following = bisect_left(lines, end + 1)
+                end = lines[following] - 1 if following < len(lines) else len(text)
             if start >= end:
                 continue
-            entity = entity.copy_with(offset=start, length=end - start)
-        events.setdefault(start, []).append(entity)
-        events.setdefault(end, []).append(entity)
+            quotes.append((start, end, entity))
+        else:
+            spans.append((start, end, entity))
 
-    # A style can cover a character only once. Of overlapping occurrences
-    # keep the one ending last, bounding active state by the number of kinds.
-    active: dict[str, MessageEntity] = {}
-    positions = sorted(events)
-    positions.append(total)
-    for offset, stop in pairwise(positions):
-        for entity in events[offset]:
-            kind = "blockquote" if entity.type in _QUOTES else entity.type
-            old = active.get(kind)
-            if entity.offset == offset:
-                if old is None or offset + entity.length > old.offset + old.length:
-                    active[kind] = entity
-            elif old is entity:
-                del active[kind]
-
-        if offset in quote_breaks and "blockquote" not in active:
-            yield indices[offset], indices[stop], []
-            continue
-        stack = list(active.values())
-        if len(stack) > 1:
-            stack.sort(key=_nesting_key)
-            for i, entity in enumerate(stack):
-                if entity.type in _CODE:
-                    del stack[i + 1:]
-                    break
-        yield indices[offset], indices[stop], stack
+    # Telegram treats consecutive lines starting with ">" as a single quote.
+    if quotes:
+        quotes.sort(key=lambda q: q[0])
+        first, last, quote = quotes[0]
+        for start, end, entity in quotes[1:]:
+            if start <= last or (
+                start == last + 1 and quote.type == entity.type == "blockquote"
+            ):
+                last = max(last, end)
+            else:
+                spans.append((first, last, quote))
+                first, last, quote = start, end, entity
+        spans.append((first, last, quote))
+    spans.sort(key=lambda s: (s[0], s[2].type not in _QUOTES, -s[1], _ORDER[s[2].type]))
+    return spans
 
 
 def _markers(entity: MessageEntity) -> tuple[str, str]:
     kind = entity.type
     if kind in _STYLES:
-        return _STYLES[kind], _STYLES[kind]
+        return _STYLES[kind]
     if kind == "blockquote":
         return ">", ""
     if kind == "expandable_blockquote":
@@ -142,6 +138,15 @@ def _markers(entity: MessageEntity) -> tuple[str, str]:
     raise ValueError(f"Unknown MarkdownV2 entity type {kind!r}")
 
 
+@dataclass(slots=True)
+class _Frame:
+    # A crossing span closes at its parent's boundary, then resumes until end.
+    stop: int
+    end: int
+    entity: MessageEntity
+    close: str
+
+
 def entities_to_markdownv2(text: str, entities: list[MessageEntity] | None = None) -> str:
     """Render text and UTF-16 entities for Telegram's MarkdownV2 parse mode.
 
@@ -152,53 +157,97 @@ def entities_to_markdownv2(text: str, entities: list[MessageEntity] | None = Non
         return _escape_markdownv2(text)
 
     parts: list[str] = []
-    opened: list[tuple[MessageEntity, str]] = []
+    opened: list[_Frame] = []
+    resume: list[_Frame] = []
+    cursor = 0
 
     def marker(tag: str) -> None:
-        # Telegram greedily reads two underscores as underline. An empty
-        # bold span separates an italic marker from the next underscore.
+        # Empty bold separates ambiguous underscores and prevents a quote
+        # after an expandable quote from turning its "||" into a spoiler.
         if tag in ("_", "__") and parts and parts[-1] == "_":
+            parts.append("**")
+        elif tag == ">" and parts[-2:] == ["||", "\n"]:
             parts.append("**")
         if tag:
             parts.append(tag)
 
-    for start, end, stack in _runs(text, entities):
-        common = 0
-        while (
-            common < len(opened)
-            and common < len(stack)
-            and opened[common][0] is stack[common]
-        ):
-            common += 1
-
-        while len(opened) > common:
-            entity, close = opened.pop()
-            # Keep standalone fences on their own lines without adding a
-            # newline to an inline or quoted code span.
-            if entity.type == "pre" and not opened:
-                if start == len(text):
-                    parts.append("\n")
-                elif text.startswith("\n\n", start, end):
-                    parts.append("\n")
-                    start += 1
-            marker(close)
-
-        while len(opened) < len(stack):
-            entity = stack[len(opened)]
-            opening, close = _markers(entity)
-            marker(opening)
-            opened.append((entity, close))
-
-        segment = text[start:end]
-        if stack and stack[-1].type in _CODE:
-            parts.append(_escape_code(segment))
-        elif stack and stack[0].type in _QUOTES:
-            # A quote continues only if '>' immediately follows the newline,
-            # even when the next token closes a style or expandable quote.
-            parts.append(_escape_markdownv2(segment).replace("\n", "\n>"))
+    def emit(stop: int) -> None:
+        nonlocal cursor
+        body = text[cursor:stop]
+        if opened and opened[-1].entity.type in _CODE:
+            parts.append(_escape_code(body))
+        elif opened and opened[0].entity.type in _QUOTES:
+            parts.append(_escape_markdownv2(body).replace("\n", "\n>"))
         else:
-            parts.append(_escape_markdownv2(segment))
+            parts.append(_escape_markdownv2(body))
+        cursor = stop
 
+    def begin(entity: MessageEntity, end: int) -> None:
+        stop = min(end, opened[-1].stop) if opened else end
+        opening, close = _markers(entity)
+        marker(opening)
+        opened.append(_Frame(stop, end, entity, close))
+
+    def reopen() -> None:
+        while resume:
+            frame = resume.pop()
+            if frame.end > cursor:
+                begin(frame.entity, frame.end)
+
+    def advance(target: int) -> None:
+        nonlocal cursor
+        while opened and opened[-1].stop <= target:
+            pos = opened[-1].stop
+            if pos > cursor:
+                emit(pos)
+            while opened and opened[-1].stop == pos:
+                frame = opened.pop()
+                if frame.entity.type == "pre" and not opened:
+                    if pos == len(text):
+                        parts.append("\n")
+                    elif text.startswith("\n\n", pos, target):
+                        parts.append("\n")
+                        cursor += 1
+                marker(frame.close)
+                if frame.end > pos:
+                    resume.append(frame)
+                if frame.entity.type in _QUOTES and pos < len(text):
+                    emit(pos + 1)
+            if resume:
+                reopen()
+        if target > cursor:
+            emit(target)
+
+    for start, end, entity in _spans(text, entities):
+        if start > cursor:
+            advance(start)
+        # No marker is meaningful inside backticks. Keep any visible tail.
+        while opened and opened[-1].entity.type in _CODE and end > cursor:
+            advance(opened[-1].stop)
+        if end <= cursor:
+            continue
+        if not opened:
+            begin(entity, end)
+        elif entity.type in _QUOTES:
+            # Quotes must be outermost even when a style starts on an earlier line.
+            while opened:
+                frame = opened.pop()
+                marker(frame.close)
+                resume.append(frame)
+            begin(entity, end)
+            reopen()
+        else:
+            # One frame per kind bounds stack depth even for repeated styles.
+            for i, frame in enumerate(opened):
+                if frame.entity.type == entity.type:
+                    if end > frame.end:
+                        frame.end = end
+                        frame.stop = min(end, opened[i - 1].stop) if i else end
+                    break
+            else:
+                begin(entity, end)
+
+    advance(len(text))
     return "".join(parts)
 
 

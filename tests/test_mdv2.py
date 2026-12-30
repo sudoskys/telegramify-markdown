@@ -234,6 +234,18 @@ class ExpandableBlockquoteTest(unittest.TestCase):
         entities = [MessageEntity("expandable_blockquote", 0, 4), MessageEntity("bold", 0, 2)]
         self.assertEqual(entities_to_markdownv2("x\ny\n", entities), "**>*x\n>*y||\n")
 
+    def test_normal_quote_after_expandable_quote_needs_a_separator(self):
+        entities = [MessageEntity("expandable_blockquote", 0, 1), MessageEntity("blockquote", 2, 1)]
+        self.assertEqual(entities_to_markdownv2("a\nb", entities), "**>a||\n**>b")
+
+    def test_consecutive_quotes_share_a_style_across_the_line_break(self):
+        entities = [
+            MessageEntity("blockquote", 2, 1),
+            MessageEntity("bold", 0, 3),
+            MessageEntity("blockquote", 0, 1),
+        ]
+        self.assertEqual(entities_to_markdownv2("a\nb", entities), ">*a\n>b*")
+
     def test_expandable_blockquote(self):
         text = "summary\ndetails"
         entities = [MessageEntity(type="expandable_blockquote", offset=0, length=utf16_len(text))]
@@ -275,6 +287,14 @@ class NestedEntityTest(unittest.TestCase):
             MessageEntity("expandable_blockquote", 0, 4),
         ]
         self.assertEqual(entities_to_markdownv2("😀!", invalid), r"😀\!")
+
+    def test_only_exact_boundaries_survive_between_adjacent_emoji(self):
+        entities = [
+            MessageEntity("bold", 2, 2),
+            MessageEntity("code", 0, 3),
+            MessageEntity("italic", 3, 2),
+        ]
+        self.assertEqual(entities_to_markdownv2("😀📌!", entities), r"😀*📌*\!")
 
     def test_user_mention_keeps_the_user_id(self):
         mention = MessageEntity("text_mention", 0, 3, user={"id": 123})
@@ -330,6 +350,10 @@ class CodeSharingRangeTest(unittest.TestCase):
             split_markdownv2("ab😀cd", [MessageEntity("code", 2, 2), MessageEntity("bold", 0, 6)], 6),
             ["*ab*", "*`😀`*", "*cd*"],
         )
+
+    def test_style_that_starts_inside_code_resumes_after_it(self):
+        entities = [MessageEntity("italic", 1, 4), MessageEntity("code", 0, 3)]
+        self.assertEqual(entities_to_markdownv2("a_b📌", entities), "`a_b`_📌_")
 
     def test_pre_is_literal_even_if_a_style_starts_inside_it(self):
         entities = [MessageEntity("pre", 0, 3, language="py"), MessageEntity("bold", 1, 1)]
