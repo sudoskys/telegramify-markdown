@@ -271,7 +271,11 @@ class TelegramMarkdownV2ServerTest(unittest.TestCase):
         """基础格式组合的 MarkdownV2 输出通过 Telegram 验证。"""
         from telegramify_markdown import convert, entities_to_markdownv2
 
-        md = "**bold** _italic_ `code` [link](https://example.com)"
+        md = (
+            "# *Heading*\n"
+            "Run **`npm i`** with [`a_b`](https://example.com)\n"
+            "> ```py\n> a_b\n> ```\n> ||hidden\n\nrest||"
+        )
         text, entities = convert(md)
         mdv2 = entities_to_markdownv2(text, entities)
         result = _send_mdv2(self.bot, self.chat_id, mdv2)

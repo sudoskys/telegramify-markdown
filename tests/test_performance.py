@@ -17,12 +17,12 @@ _MAX_GROWTH = 10.0
 
 
 def _best_of(fn, rounds: int = 3) -> float:
-    """Take the minimum across rounds to mask GC and scheduler noise."""
+    """Measure CPU work so time descheduled on a busy runner is excluded."""
     best = float("inf")
     for _ in range(rounds):
-        start = time.perf_counter()
+        start = time.process_time()
         fn()
-        best = min(best, time.perf_counter() - start)
+        best = min(best, time.process_time() - start)
     return best
 
 

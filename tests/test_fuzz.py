@@ -14,7 +14,15 @@ from html.parser import HTMLParser
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from telegramify_markdown import convert, entities_to_markdownv2, richify, split_entities, split_rich
+from telegramify_markdown import (
+    MessageEntity,
+    convert,
+    entities_to_markdownv2,
+    richify,
+    split_entities,
+    split_markdownv2,
+    split_rich,
+)
 from telegramify_markdown.entity import utf16_len
 
 settings.register_profile(
@@ -146,9 +154,13 @@ class EntityFuzzTest(unittest.TestCase):
             if text[start:end].strip():
                 group = []
                 for entity in entities:
-                    overlap = range(max(entity.offset, offset), min(entity.offset + entity.length, stop))
+                    overlap = range(
+                        max(entity.offset, offset), min(entity.offset + entity.length, stop)
+                    )
                     if overlap:
-                        group.append(dict(entity.to_dict(), offset=overlap.start - offset, length=len(overlap)))
+                        group.append(
+                            dict(entity.to_dict(), offset=overlap.start - offset, length=len(overlap))
+                        )
                 expected.append((text[start:end], group))
             start, offset = end, stop
 
@@ -157,6 +169,24 @@ class EntityFuzzTest(unittest.TestCase):
             [(chunk, [e.to_dict() for e in group]) for chunk, group in chunks],
             expected,
         )
+
+
+class MarkdownV2FuzzTest(unittest.TestCase):
+    @given(
+        st.text(alphabet="a中文😀🇨🇳_*[]()~`>#+-=|{}.!\\", min_size=1, max_size=150),
+        st.integers(min_value=14, max_value=80),
+    )
+    def test_split_styled_code_round_trips(self, text, limit):
+        length = len(text.encode("utf-16-le")) // 2
+        entities = [MessageEntity(kind, 0, length) for kind in ("code", "italic", "underline")]
+        chunks = split_markdownv2(text, entities, limit)
+        decoded = []
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk.encode("utf-16-le")) // 2, limit)
+            match = re.fullmatch(r"___`((?:[^\\`]|\\[\\`])+)`_\*\*__", chunk)
+            self.assertIsNotNone(match, chunk)
+            decoded.append(re.sub(r"\\(.)", r"\1", match[1]))
+        self.assertEqual("".join(decoded), text)
 
 
 class RichFuzzTest(unittest.TestCase):

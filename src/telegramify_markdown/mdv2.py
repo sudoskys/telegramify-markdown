@@ -1,261 +1,203 @@
-"""将 (text, list[MessageEntity]) 反向转换为 MarkdownV2 字符串。
-
-用户的中间件 API 不支持 entities 参数时，可用此模块将 convert() 的输出
-转为 parse_mode="MarkdownV2" 可直接使用的字符串。
-
-核心算法：扫描线事件排序
-1. 构建 UTF-16 offset → Python index 映射
-2. 将每个 entity 拆为 open/close 事件，按 Python index 排序
-3. 从左到右扫描文本，在事件边界插入 MarkdownV2 标记，分区域转义
-4. blockquote 在扫描过程中内联处理（逐行添加 > 前缀），不做后处理
-"""
+"""Render UTF-16 entity ranges as Telegram MarkdownV2."""
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
+from collections.abc import Iterator
+from itertools import pairwise
 
-from telegramify_markdown.entity import MessageEntity, _entities_by_range, split_entities, utf16_len
-
-# MarkdownV2 普通文本需要转义的 20 个字符
-_MDV2_ESCAPE_CHARS = "_*[]()~`>#+-=|{}.!\\"
-
-# code/pre 内只需转义的字符
-_CODE_ESCAPE_CHARS = "`\\"
-
-# URL 内只需转义的字符
-_URL_ESCAPE_CHARS = ")\\"
+from telegramify_markdown.entity import (
+    MessageEntity,
+    _entities_by_range,
+    _utf16_offsets,
+    split_entities,
+    utf16_len,
+)
 
 
 def _escape_table(chars: str) -> dict[int, str]:
     return str.maketrans({ch: "\\" + ch for ch in chars})
 
 
-_MDV2_TRANS = _escape_table(_MDV2_ESCAPE_CHARS)
-_CODE_TRANS = _escape_table(_CODE_ESCAPE_CHARS)
-_URL_TRANS = _escape_table(_URL_ESCAPE_CHARS)
+_MDV2_TRANS = _escape_table("_*[]()~`>#+-=|{}.!\\")
+_CODE_TRANS = _escape_table("`\\")
+_URL_TRANS = _escape_table(")\\")
 
 
 def _escape_markdownv2(text: str) -> str:
-    """普通文本区域的 MarkdownV2 转义（20 个特殊字符）。"""
     return text.translate(_MDV2_TRANS)
 
 
 def _escape_code(text: str) -> str:
-    """code/pre 内部的转义（只转义 ` 和 \\）。"""
     return text.translate(_CODE_TRANS)
 
 
 def _escape_url(url: str) -> str:
-    """URL 内部的转义（只转义 ) 和 \\）。"""
     return url.translate(_URL_TRANS)
 
 
-def _utf16_offset_to_pyindex(text: str) -> dict[int, int]:
-    """构建 UTF-16 offset → Python str index 的映射表。
-
-    返回 dict，key 为 UTF-16 offset，value 为对应的 Python index。
-    包含 text 末尾的哨兵位置。
-    """
-    mapping: dict[int, int] = {}
-    utf16_pos = 0
-    for i, ch in enumerate(text):
-        mapping[utf16_pos] = i
-        utf16_pos += 2 if ord(ch) > 0xFFFF else 1
-    mapping[utf16_pos] = len(text)  # 哨兵：末尾位置
-    return mapping
-
-
-# entity type → (open_tag, close_tag) 的简单标记映射
-_SIMPLE_MARKERS: dict[str, tuple[str, str]] = {
-    "bold": ("*", "*"),
-    "italic": ("_", "_"),
-    "underline": ("__", "__"),
-    "strikethrough": ("~", "~"),
-    "spoiler": ("||", "||"),
+_QUOTES = ("blockquote", "expandable_blockquote")
+_CODE = ("pre", "code")
+_STYLES = {"bold": "*", "underline": "__", "italic": "_", "strikethrough": "~", "spoiler": "||"}
+# For equal spans, backticks must open last. Every marker inside them is literal.
+_ORDER = {
+    kind: rank for rank, kind in enumerate(
+        (*_QUOTES, "text_link", "text_mention", "custom_emoji", "date_time", *_STYLES, *_CODE)
+    )
 }
 
-# 这些 entity type 的内容在 code 转义区域
-_CODE_ENTITY_TYPES = frozenset({"code", "pre"})
+
+def _nesting_key(entity: MessageEntity) -> tuple[bool, int, int, int]:
+    return (entity.type not in _QUOTES, entity.offset, -entity.length, _ORDER[entity.type])
+
+
+def _runs(
+    text: str, entities: list[MessageEntity]
+) -> Iterator[tuple[int, int, list[MessageEntity]]]:
+    """Yield Python slices and their outer-to-inner formatting at each boundary."""
+    indices = dict(zip(_utf16_offsets(text), range(len(text) + 1)))
+    total = next(reversed(indices))
+    events: dict[int, list[MessageEntity]] = {0: []}
+    quote_breaks: set[int] = set()
+    lines: list[int] = []
+    for entity in entities:
+        start, end = entity.offset, entity.offset + entity.length
+        if end <= start or start not in indices or end not in indices or entity.type not in _ORDER:
+            continue
+        if entity.type in _QUOTES:
+            # MarkdownV2 can quote only whole lines. Include any list prefix
+            # and leave the terminating newline free of inline markers.
+            if not lines:
+                lines = [0] + [offset + 1 for offset, char in zip(indices, text) if char == "\n"]
+            start = lines[bisect_right(lines, start) - 1]
+            following = bisect_left(lines, end)
+            if following < len(lines):
+                end = lines[following] - 1
+                quote_breaks.add(end)
+                events.setdefault(end + 1, [])
+            else:
+                end = total
+            if start >= end:
+                continue
+            entity = entity.copy_with(offset=start, length=end - start)
+        events.setdefault(start, []).append(entity)
+        events.setdefault(end, []).append(entity)
+
+    # A style can cover a character only once. Of overlapping occurrences
+    # keep the one ending last, bounding active state by the number of kinds.
+    active: dict[str, MessageEntity] = {}
+    positions = sorted(events)
+    positions.append(total)
+    for offset, stop in pairwise(positions):
+        for entity in events[offset]:
+            kind = "blockquote" if entity.type in _QUOTES else entity.type
+            old = active.get(kind)
+            if entity.offset == offset:
+                if old is None or offset + entity.length > old.offset + old.length:
+                    active[kind] = entity
+            elif old is entity:
+                del active[kind]
+
+        if offset in quote_breaks and "blockquote" not in active:
+            yield indices[offset], indices[stop], []
+            continue
+        stack = list(active.values())
+        if len(stack) > 1:
+            stack.sort(key=_nesting_key)
+            for i, entity in enumerate(stack):
+                if entity.type in _CODE:
+                    del stack[i + 1:]
+                    break
+        yield indices[offset], indices[stop], stack
+
+
+def _markers(entity: MessageEntity) -> tuple[str, str]:
+    kind = entity.type
+    if kind in _STYLES:
+        return _STYLES[kind], _STYLES[kind]
+    if kind == "blockquote":
+        return ">", ""
+    if kind == "expandable_blockquote":
+        return "**>", "||"
+    if kind == "code":
+        return "`", "`"
+    if kind == "pre":
+        # TDLib reads only the first word as the language. Additional info
+        # would become visible code, and a backtick could close the fence.
+        words = (entity.language or "").partition("`")[0].split(maxsplit=1)
+        return "```" + (words[0] if words else "") + "\n", "```"
+    if kind == "text_link":
+        return "[", f"]({_escape_url(entity.url or '')})"
+    if kind == "text_mention":
+        user_id = (entity.user or {}).get("id")
+        return ("[", f"](tg://user?id={user_id})") if user_id else ("", "")
+    if kind == "custom_emoji":
+        return "![", f"](tg://emoji?id={entity.custom_emoji_id or ''})"
+    if kind == "date_time":
+        unix = "" if entity.unix_time is None else str(entity.unix_time)
+        url = f"tg://time?unix={unix}"
+        if entity.date_time_format is not None:
+            url += f"&format={_escape_url(entity.date_time_format)}"
+        return "![", f"]({url})"
+    raise ValueError(f"Unknown MarkdownV2 entity type {kind!r}")
 
 
 def entities_to_markdownv2(text: str, entities: list[MessageEntity] | None = None) -> str:
-    """将 (text, entities) 转换为 MarkdownV2 格式字符串。
+    """Render text and UTF-16 entities for Telegram's MarkdownV2 parse mode.
 
-    :param text: 纯文本内容
-    :param entities: MessageEntity 列表（UTF-16 offset/length）
-    :return: 可直接用于 Telegram parse_mode="MarkdownV2" 的字符串
+    Ignore unsupported entities and empty or invalid ranges. Crossing styles
+    are closed and reopened at the intersection. Code contents stay literal.
     """
-    if not text:
-        return ""
-    if not entities:
+    if not text or not entities:
         return _escape_markdownv2(text)
 
-    utf16_to_py = _utf16_offset_to_pyindex(text)
-
-    # 分离 blockquote 和其他 entity，并将 blockquote 转为 Python index 范围
-    bq_ranges: list[tuple[int, int, str]] = []  # (start_py, end_py, type)
-    other_entities: list[MessageEntity] = []
-    for ent in entities:
-        if ent.type in ("blockquote", "expandable_blockquote"):
-            start_py = utf16_to_py.get(ent.offset)
-            end_py = utf16_to_py.get(ent.offset + ent.length)
-            if start_py is not None and end_py is not None:
-                bq_ranges.append((start_py, end_py, ent.type))
-        else:
-            other_entities.append(ent)
-
-    # MarkdownV2 reads everything between backticks literally, so when code/pre
-    # shares its range with another entity it has to be the inner one. The sort
-    # is stable, and later entities open inside (and close before) earlier ones.
-    other_entities.sort(key=lambda e: e.type in _CODE_ENTITY_TYPES)
-
-    # Blockquote position lookup runs once per line, so it must be constant or
-    # logarithmic.
-    expandable_starts = {
-        start_py for start_py, _, typ in bq_ranges if typ == "expandable_blockquote"
-    }
-    expandable_end_positions = {
-        end_py for _, end_py, typ in bq_ranges if typ == "expandable_blockquote"
-    }
-
-    sorted_ranges = sorted(bq_ranges)
-    bq_starts = [start_py for start_py, _, _ in sorted_ranges]
-    # Prefix maximum of end positions: the rightmost end among ranges starting
-    # at or before py_idx. If it exceeds py_idx some range covers py_idx --
-    # ranges may nest, so the nearest one alone is not enough.
-    bq_max_end: list[int] = []
-    running_max = 0
-    for _, end_py, _typ in sorted_ranges:
-        running_max = max(running_max, end_py)
-        bq_max_end.append(running_max)
-
-    def _in_bq(py_idx: int) -> bool:
-        """Whether py_idx falls inside any blockquote range."""
-        k = bisect_right(bq_starts, py_idx)
-        return k > 0 and bq_max_end[k - 1] > py_idx
-
-    # 构建扫描线事件
-    events: list[tuple[int, int, int, int, MessageEntity]] = []
-    for seq, ent in enumerate(other_entities):
-        start_utf16 = ent.offset
-        end_utf16 = ent.offset + ent.length
-        start_py = utf16_to_py.get(start_utf16)
-        end_py = utf16_to_py.get(end_utf16)
-        if start_py is None or end_py is None:
-            continue
-        events.append((start_py, 1, -ent.length, seq, ent))    # open
-        events.append((end_py, 0, ent.length, -seq, ent))       # close: -seq 实现 LIFO
-
-    events.sort(key=lambda e: (e[0], e[1], e[2], e[3]))
-    events_by_pos: dict[int, list[tuple[int, int, int, int, MessageEntity]]] = {}
-    for event in events:
-        events_by_pos.setdefault(event[0], []).append(event)
-    boundary_positions = sorted(set(events_by_pos) | expandable_end_positions)
-
-    # 追踪当前活跃的 code/pre entity
-    active_code_entities: set[int] = set()
-    previous_event_closed_pre = False
-
-    # 构建结果
     parts: list[str] = []
-    prev_py = 0
+    opened: list[tuple[MessageEntity, str]] = []
 
-    # 输出文本第一行的 blockquote 前缀（如果 position 0 在 blockquote 内）
-    if bq_ranges:
-        if 0 in expandable_starts:
-            parts.append("**>")
-        elif _in_bq(0):
-            parts.append(">")
-
-    def _emit_segment(segment: str, seg_start_py: int) -> None:
-        """输出文本段，在 \\n 后插入 blockquote 前缀。"""
-        escape_fn = _escape_code if active_code_entities else _escape_markdownv2
-        if not bq_ranges:
-            parts.append(escape_fn(segment))
-            return
-        # 逐行处理，在每个 \n 后检查下一行是否在 blockquote 内
-        line_start = 0
-        for i, ch in enumerate(segment):
-            if ch == "\n":
-                parts.append(escape_fn(segment[line_start:i]))
-                parts.append("\n")
-                next_py = seg_start_py + i + 1
-                # 检查下一行的 blockquote 状态
-                if next_py in expandable_starts:
-                    parts.append("**>")
-                elif _in_bq(next_py):
-                    parts.append(">")
-                line_start = i + 1
-        # 输出最后一段（\n 之后的剩余内容）
-        if line_start < len(segment):
-            parts.append(escape_fn(segment[line_start:]))
-
-    def _emit_text_between(start_py: int, end_py: int, after_pre: bool) -> None:
-        """输出两个事件边界之间的普通文本。"""
-        segment = text[start_py:end_py]
-        seg_start_py = start_py
-        if after_pre and segment.startswith("\n\n"):
-            # pre 的关闭 fence 已经以换行结束；文本边界再出现双换行时，
-            # 只需要保留一个分隔，避免 MarkdownV2 多渲染一行。
-            segment = segment[1:]
-            seg_start_py += 1
-        if segment:
-            _emit_segment(segment, seg_start_py)
-
-    def _emit_tag(tag: str, pos_py: int) -> None:
-        """输出标记字符串，处理 tag 中的 \\n（如 pre 的 ```\\n）。
-
-        tag 中的 \\n 后如果对应的原始文本位置在 blockquote 内，也需加 > 前缀。
-        """
-        if not bq_ranges or "\n" not in tag:
+    def marker(tag: str) -> None:
+        # Telegram greedily reads two underscores as underline. An empty
+        # bold span separates an italic marker from the next underscore.
+        if tag in ("_", "__") and parts and parts[-1] == "_":
+            parts.append("**")
+        if tag:
             parts.append(tag)
-            return
-        # tag 中的 \n 后需要检查 blockquote
-        # pos_py 是 tag 对应的原始文本边界位置
-        # pos_py may land just outside the blockquote boundary; look one back
-        inside = _in_bq(pos_py) or (pos_py > 0 and _in_bq(pos_py - 1))
-        if inside:
-            parts.append(tag.replace("\n", "\n>"))
+
+    for start, end, stack in _runs(text, entities):
+        common = 0
+        while (
+            common < len(opened)
+            and common < len(stack)
+            and opened[common][0] is stack[common]
+        ):
+            common += 1
+
+        while len(opened) > common:
+            entity, close = opened.pop()
+            # Keep standalone fences on their own lines without adding a
+            # newline to an inline or quoted code span.
+            if entity.type == "pre" and not opened:
+                if start == len(text):
+                    parts.append("\n")
+                elif text.startswith("\n\n", start, end):
+                    parts.append("\n")
+                    start += 1
+            marker(close)
+
+        while len(opened) < len(stack):
+            entity = stack[len(opened)]
+            opening, close = _markers(entity)
+            marker(opening)
+            opened.append((entity, close))
+
+        segment = text[start:end]
+        if stack and stack[-1].type in _CODE:
+            parts.append(_escape_code(segment))
+        elif stack and stack[0].type in _QUOTES:
+            # A quote continues only if '>' immediately follows the newline,
+            # even when the next token closes a style or expandable quote.
+            parts.append(_escape_markdownv2(segment).replace("\n", "\n>"))
         else:
-            parts.append(tag)
-
-    # 扫描线主循环
-    for pos in boundary_positions:
-        # 输出 prev_py 到 pos 之间的文本段
-        if pos > prev_py:
-            _emit_text_between(prev_py, pos, previous_event_closed_pre)
-            previous_event_closed_pre = False
-
-        # 同一边界先关闭内部 entity，再关闭 expandable blockquote，
-        # 最后打开后续 entity，避免 MarkdownV2 标记交叉。
-        closed_pre_at_pos = False
-        pos_events = events_by_pos.get(pos, [])
-        for _, event_type, _, _, ent in pos_events:
-            if event_type != 0:
-                continue
-            ent_id = id(ent)
-            active_code_entities.discard(ent_id)
-            _emit_tag(_get_close_tag(ent), pos)
-            if ent.type == "pre":
-                closed_pre_at_pos = True
-
-        if pos in expandable_end_positions:
-            parts.append("||")
-
-        for _, event_type, _, _, ent in pos_events:
-            if event_type != 1:
-                continue
-            ent_id = id(ent)
-            if ent.type in _CODE_ENTITY_TYPES:
-                active_code_entities.add(ent_id)
-            _emit_tag(_get_open_tag(ent), pos)
-
-        previous_event_closed_pre = closed_pre_at_pos
-        prev_py = pos
-
-    # 输出剩余文本
-    if prev_py < len(text):
-        _emit_text_between(prev_py, len(text), previous_event_closed_pre)
+            parts.append(_escape_markdownv2(segment))
 
     return "".join(parts)
 
@@ -270,7 +212,8 @@ def split_markdownv2(
     ``split_entities()`` limits the plain text length. MarkdownV2 adds escapes and
     formatting markers, so a plain-text chunk near 4096 code units can still become
     too long after ``entities_to_markdownv2()``. This helper splits by the rendered
-    MarkdownV2 length instead.
+    MarkdownV2 length instead. Raise ValueError for a nonpositive limit or
+    when even one character with its markers and escapes cannot fit.
     """
     pending = split_entities(text, entities or [], max_utf16_len)
     pending.reverse()
@@ -296,50 +239,3 @@ def split_markdownv2(
             pending.append((left, before))
 
     return chunks
-
-
-def _get_open_tag(ent: MessageEntity) -> str:
-    """获取 entity 的开始标记。"""
-    if ent.type in _SIMPLE_MARKERS:
-        return _SIMPLE_MARKERS[ent.type][0]
-    if ent.type == "code":
-        return "`"
-    if ent.type == "pre":
-        lang = ent.language or ""
-        if lang:
-            return f"```{lang}\n"
-        return "```\n"
-    if ent.type == "text_link":
-        return "["
-    if ent.type == "custom_emoji":
-        return "!["
-    if ent.type == "date_time":
-        return "!["
-    if ent.type == "text_mention":
-        return "["
-    return ""
-
-
-def _get_close_tag(ent: MessageEntity) -> str:
-    """获取 entity 的结束标记。"""
-    if ent.type in _SIMPLE_MARKERS:
-        return _SIMPLE_MARKERS[ent.type][1]
-    if ent.type == "code":
-        return "`"
-    if ent.type == "pre":
-        return "\n```"
-    if ent.type == "text_link":
-        url = _escape_url(ent.url or "")
-        return f"]({url})"
-    if ent.type == "custom_emoji":
-        emoji_id = ent.custom_emoji_id or ""
-        return f"](tg://emoji?id={emoji_id})"
-    if ent.type == "date_time":
-        unix_time = "" if ent.unix_time is None else str(ent.unix_time)
-        url = f"tg://time?unix={unix_time}"
-        if ent.date_time_format is not None:
-            url += f"&format={_escape_url(ent.date_time_format)}"
-        return f"]({url})"
-    if ent.type == "text_mention":
-        return "]"
-    return ""

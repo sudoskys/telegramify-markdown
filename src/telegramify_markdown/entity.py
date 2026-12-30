@@ -60,19 +60,13 @@ class MessageEntity:
         return dataclasses.replace(self, **changes)
 
 
-def _build_utf16_offset_table(text: str) -> list[int]:
-    """Build a cumulative UTF-16 offset table for each character position.
-
-    Returns a list of length len(text)+1 where result[i] is the UTF-16
-    offset of text[i] (or the total length for i == len(text)).
-    """
-    offsets = [0] * (len(text) + 1)
-    cum = 0
-    for i, ch in enumerate(text):
-        offsets[i] = cum
-        cum += 2 if ord(ch) > 0xFFFF else 1
-    offsets[len(text)] = cum
-    return offsets
+def _utf16_offsets(text: str) -> Iterator[int]:
+    """Yield the offset at each Python character boundary, including the end."""
+    offset = 0
+    yield offset
+    for char in text:
+        offset += 2 if ord(char) > 0xFFFF else 1
+        yield offset
 
 
 def _split_text(text: str, max_utf16_len: int) -> Iterator[tuple[int, str]]:
@@ -84,7 +78,7 @@ def _split_text(text: str, max_utf16_len: int) -> Iterator[tuple[int, str]]:
             yield 0, text
         return
 
-    offsets = _build_utf16_offset_table(text)
+    offsets = list(_utf16_offsets(text))
     start = 0
     while start < len(text):
         end = bisect_right(offsets, offsets[start] + max_utf16_len, lo=start) - 1
