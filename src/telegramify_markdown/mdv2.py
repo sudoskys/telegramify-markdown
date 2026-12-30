@@ -21,8 +21,6 @@ _MDV2_TRANS = str.maketrans({ch: "\\" + ch for ch in _RESERVED})
 
 
 def _escape_markdownv2(text: str) -> str:
-    if not _NEEDS_ESCAPE.search(text):
-        return text
     return text.translate(_MDV2_TRANS)
 
 
@@ -156,6 +154,7 @@ def entities_to_markdownv2(text: str, entities: list[MessageEntity] | None = Non
     if not text or not entities:
         return _escape_markdownv2(text)
 
+    needs_escape = _NEEDS_ESCAPE.search(text) is not None
     parts: list[str] = []
     opened: list[_Frame] = []
     resume: list[_Frame] = []
@@ -174,12 +173,12 @@ def entities_to_markdownv2(text: str, entities: list[MessageEntity] | None = Non
     def emit(stop: int) -> None:
         nonlocal cursor
         body = text[cursor:stop]
-        if opened and opened[-1].entity.type in _CODE:
-            parts.append(_escape_code(body))
-        elif opened and opened[0].entity.type in _QUOTES:
-            parts.append(_escape_markdownv2(body).replace("\n", "\n>"))
-        else:
-            parts.append(_escape_markdownv2(body))
+        in_code = opened and opened[-1].entity.type in _CODE
+        if needs_escape:
+            body = _escape_code(body) if in_code else _escape_markdownv2(body)
+        if not in_code and opened and opened[0].entity.type in _QUOTES:
+            body = body.replace("\n", "\n>")
+        parts.append(body)
         cursor = stop
 
     def begin(entity: MessageEntity, end: int) -> None:
