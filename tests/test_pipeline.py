@@ -23,6 +23,11 @@ class ProcessMarkdownTest(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_text_chunks_fit_entity_limit(self):
+        results = await process_markdown(" ".join(["`x`"] * 101))
+        self.assertEqual([len(r.entities) for r in results], [100, 1])
+        self.assertEqual("".join(r.text for r in results), " ".join(["x"] * 101))
+
     async def test_impossible_length_fails_even_without_text(self):
         for md, limit in [("😀", 1), ("", 0), ("```\nx\n```", -1)]:
             with self.subTest(md=md), self.assertRaises(ValueError):

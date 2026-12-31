@@ -181,6 +181,34 @@ class SplitEntitiesTest(unittest.TestCase):
                 f"Chunk '{chunk_text}' missing bold entity",
             )
 
+    def test_chunk_fits_entity_limit(self):
+        text = " ".join(["x"] * 101)
+        entities = [MessageEntity(type="code", offset=2 * i, length=1) for i in range(101)]
+        result = split_entities(text, entities, max_utf16_len=4096)
+        self.assertEqual("".join(chunk for chunk, _ in result), text)
+        self.assertEqual([len(group) for _, group in result], [100, 1])
+        self.assertEqual(result[1], ("x", [MessageEntity(type="code", offset=0, length=1)]))
+
+    def test_entity_limit_prefers_newline(self):
+        text = "x y\n" * 60
+        entities = [MessageEntity(type="code", offset=2 * i, length=1) for i in range(120)]
+        result = split_entities(text, entities, max_utf16_len=4096)
+        self.assertEqual([chunk for chunk, _ in result], ["x y\n" * 50, "x y\n" * 10])
+
+    def test_entity_limit_counts_both_parts_of_a_cut_style(self):
+        text = "a x b " * 34
+        entities = []
+        for start in range(0, len(text), 6):
+            entities.append(MessageEntity(type="bold", offset=start, length=5))
+            entities.append(MessageEntity(type="code", offset=start + 2, length=1))
+        # Telegram counts "a", "x" and "b" of each group: 33 groups are 99 entities.
+        result = split_entities(text, entities, max_utf16_len=4096)
+        self.assertEqual([chunk for chunk, _ in result], ["a x b " * 33 + "a ", "x b "])
+
+    def test_more_entities_than_the_limit_on_one_character(self):
+        entities = [MessageEntity(type="bold", offset=0, length=1) for _ in range(101)]
+        self.assertEqual(split_entities("x", entities, max_utf16_len=10), [("x", entities)])
+
     def test_split_preserves_date_time_fields(self):
         text = "time\nlater"
         entities = [

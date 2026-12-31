@@ -35,6 +35,8 @@ a parallel output surface for Bot API 10.1 structured messages.
 `convert()` returns plain text and entities with half-open UTF-16 ranges.
 `split_entities()` and `telegramify()` prefer line breaks, omit whitespace-only
 chunks and retain each intersecting entity's metadata, order and local range.
+Each chunk stays within the 100 entities Telegram keeps per message, counting
+both parts of a style that another style or code cuts in two.
 `split_markdownv2()` budgets the rendered string including markers and escapes.
 All three reject nonpositive limits and raise `ValueError` when one character
 cannot fit. In MarkdownV2, two units fit 😀 or an escaped exclamation mark.

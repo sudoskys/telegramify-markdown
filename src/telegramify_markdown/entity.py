@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import dataclasses
 import re
-from bisect import bisect_right
-from collections.abc import Iterator
+from bisect import bisect_left, bisect_right
+from collections.abc import Iterable, Iterator
 from typing import Optional
 
 
@@ -61,6 +61,11 @@ class MessageEntity:
         return dataclasses.replace(self, **changes)
 
 
+# Telegram silently drops the formatting entities of a message beyond this count.
+_MAX_ENTITIES = 100
+_STYLES = frozenset({"bold", "italic", "underline", "strikethrough", "spoiler"})
+_STYLE_BREAKS = _STYLES | {"code", "pre"}
+
 _ASTRAL = re.compile(r"[\U00010000-\U0010ffff]")
 
 
@@ -71,19 +76,47 @@ def _surrogate_offsets(text: str) -> list[int]:
     return [match.start() + n for n, match in enumerate(_ASTRAL.finditer(text), 1)]
 
 
-def _split_text(text: str, max_utf16_len: int) -> Iterator[tuple[int, str]]:
+def _entity_limit(
+    opened: list[MessageEntity], entities: Iterable[MessageEntity], start: int, limit: int
+) -> int:
+    """Lower limit to the offset where a chunk from start would exceed _MAX_ENTITIES.
+
+    opened holds the entities that continue into the chunk. The sorted entities
+    that start inside it are appended.
+    """
+    count = len(opened)
+    for entity in entities:
+        if entity.offset >= limit:
+            break
+        count += 1
+        # Telegram cuts a style in two where another style or code starts
+        # inside it, and counts both parts.
+        if entity.type in _STYLE_BREAKS:
+            count += sum(
+                e.type in _STYLES and max(e.offset, start) < entity.offset < e.offset + e.length
+                for e in opened
+            )
+        if count > _MAX_ENTITIES and entity.offset > start:
+            return entity.offset
+        opened.append(entity)
+    return limit
+
+
+def _split_text(
+    text: str, max_utf16_len: int, entities: list[MessageEntity]
+) -> Iterator[tuple[int, str]]:
     """Yield each nonblank chunk with its original UTF-16 start offset."""
     if max_utf16_len <= 0:
         raise ValueError("max_utf16_len must be greater than 0")
-    if utf16_len(text) <= max_utf16_len:
-        if text.strip():
-            yield 0, text
-        return
 
+    entities = sorted(entities, key=lambda e: e.offset)
+    offsets = [e.offset for e in entities]
     interiors = _surrogate_offsets(text)
+    opened: list[MessageEntity] = []
     start = offset = 0
     while start < len(text):
-        limit = offset + max_utf16_len
+        following = (entities[i] for i in range(bisect_left(offsets, offset), len(entities)))
+        limit = _entity_limit(opened, following, offset, offset + max_utf16_len)
         # Counting an interior at the limit rounds the cut down to the pair's start.
         end = min(len(text), limit - bisect_right(interiors, limit))
         if end == start:
@@ -97,6 +130,7 @@ def _split_text(text: str, max_utf16_len: int) -> Iterator[tuple[int, str]]:
             yield offset, chunk
         offset += utf16_len(chunk)
         start = end
+        opened = [e for e in opened if e.offset < offset < e.offset + e.length]
 
 
 def _entities_by_range(
@@ -126,10 +160,11 @@ def split_entities(
 ) -> list[tuple[str, list[MessageEntity]]]:
     """Split text at newlines when possible, clipping entities into each chunk.
 
+    Each chunk fits max_utf16_len and Telegram's limit of 100 entities per message.
     Whitespace-only chunks are omitted because Telegram rejects them. Raise
     ValueError for a nonpositive UTF-16 limit or a character that cannot fit.
     """
-    chunks = list(_split_text(text, max_utf16_len))
+    chunks = list(_split_text(text, max_utf16_len, entities))
     if not chunks:
         return []
     if len(chunks) == 1 and len(chunks[0][1]) == len(text):
