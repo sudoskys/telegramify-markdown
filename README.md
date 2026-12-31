@@ -276,6 +276,7 @@ for chunk_text, chunk_entities in split_entities(text, entities, max_utf16_len=4
 ```
 
 `split_entities()` omits empty and whitespace-only chunks because Telegram rejects them as empty messages.
+It also keeps each chunk within 100 entities, because Telegram silently drops the formatting beyond that.
 
 ### `markdownify()` — direct Markdown to MarkdownV2
 

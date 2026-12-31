@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from telegramify_markdown.config import RenderConfig
 from telegramify_markdown.converter import Segment, convert_with_segments
-from telegramify_markdown.entity import MessageEntity, _entities_by_range, _split_text, utf16_len
+from telegramify_markdown.entity import MessageEntity, _entities_by_range, split_entities, utf16_len
 from telegramify_markdown.logger import logger
 from telegramify_markdown.code_file import get_filename
 from telegramify_markdown.content import ContentTrace, File, Photo, Text
@@ -45,6 +45,7 @@ async def process_markdown(
        - mermaid → render as Photo (or File on failure), unless *render_mermaid* is False
        - code_block → extract as File if line count ≥ *min_file_lines*
        - text regions → collect and split by *max_message_length*
+         and Telegram's limit of 100 entities per message
     3. Return ordered list of Text | File | Photo
     """
     full_text, full_entities, segments = convert_with_segments(
@@ -69,26 +70,32 @@ async def process_markdown(
 
     # Plan all text ranges before rendering media. File contents and trimmed
     # newlines leave gaps in the original UTF-16 coordinate space.
-    pieces: list[str | Segment] = []
+    regions: list[str] = []
     ranges: list[tuple[int, int]] = []
     cursor_py = cursor_utf16 = 0
     for segment in [*special_segments, None]:
         end = segment.text_start if segment else len(full_text)
-        region, base = _trim_newlines(full_text[cursor_py:end], cursor_utf16)
-        for offset, chunk in _split_text(region, max_message_length):
-            body, start = _trim_newlines(chunk, base + offset)
-            pieces.append(body)
-            ranges.append((start, start + utf16_len(body)))
+        region, start = _trim_newlines(full_text[cursor_py:end], cursor_utf16)
+        regions.append(region)
+        ranges.append((start, start + utf16_len(region)))
         if segment:
-            pieces.append(segment)
             cursor_py = segment.text_end
             cursor_utf16 = segment.utf16_end
 
-    groups = iter(_entities_by_range(full_entities, ranges))
+    pieces: list[Text | Segment] = []
+    groups = _entities_by_range(full_entities, ranges)
+    for region, group, segment in zip(regions, groups, [*special_segments, None]):
+        for chunk, chunk_entities in split_entities(region, group, max_message_length):
+            body, start = _trim_newlines(chunk, 0)
+            [entities] = _entities_by_range(chunk_entities, [(start, start + utf16_len(body))])
+            pieces.append(Text(body, entities, ContentTrace(source_type="text")))
+        if segment:
+            pieces.append(segment)
+
     result: list[Text | File | Photo] = []
     for piece in pieces:
-        if isinstance(piece, str):
-            result.append(Text(piece, next(groups), ContentTrace(source_type="text")))
+        if isinstance(piece, Text):
+            result.append(piece)
         elif piece.kind == "mermaid":
             await _handle_mermaid(result, piece, config)
         else:
